@@ -70,7 +70,9 @@ describe('EventsService Admin Actions', () => {
     };
 
     refundsService = {
-      triggerAutomaticEventCancellationRefunds: jest.fn().mockResolvedValue({ count: 1 }),
+      triggerAutomaticEventCancellationRefunds: jest
+        .fn()
+        .mockResolvedValue({ count: 1 }),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -130,7 +132,9 @@ describe('EventsService Admin Actions', () => {
       );
 
       expect(result.message).toBe('Event cancelled successfully');
-      expect(refundsService.triggerAutomaticEventCancellationRefunds).toHaveBeenCalledWith(
+      expect(
+        refundsService.triggerAutomaticEventCancellationRefunds,
+      ).toHaveBeenCalledWith(
         'event-1',
         'Cancelled by admin',
         'admin-id',

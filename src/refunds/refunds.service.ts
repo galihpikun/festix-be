@@ -462,7 +462,16 @@ export class RefundsService {
     const refund = await this.prisma.refund.findUnique({
       where: { id: refundId },
       include: {
-        order: true,
+        order: {
+          include: {
+            orderItems: {
+              include: {
+                ticketType: true,
+                issuedTickets: true,
+              },
+            },
+          },
+        },
         event: true,
       },
     });
@@ -519,17 +528,44 @@ export class RefundsService {
     }
 
     try {
+      const xenditReason =
+        refund.type === RefundType.EVENT_CANCELLATION
+          ? 'CANCELLATION'
+          : 'REQUESTED_BY_CUSTOMER';
+
       const xenditRes = await this.xenditService.createRefund({
         paymentId,
         amount: refund.amount.toNumber(),
-        reason: refund.reason,
+        reason: xenditReason,
         idempotencyKey: refund.idempotencyKey || randomUUID(),
         metadata: {
           refundId: refund.id,
           orderId: refund.orderId,
           eventId: refund.eventId,
+          customerReason: refund.reason,
         },
       });
+
+      if (xenditRes.status === 'SUCCEEDED') {
+        await this.finalizeRefundSucceeded(refund, xenditRes.id);
+        const finalized = await this.prisma.refund.findUnique({
+          where: { id: refund.id },
+        });
+        await this.auditLogs.log(
+          adminId,
+          'APPROVE_REFUND_BALANCE',
+          'Refund',
+          refund.id,
+          {
+            pgRefundId: xenditRes.id,
+            status: 'SUCCEEDED',
+          },
+        );
+        return {
+          message: 'Refund approved and credited to customer balance',
+          refund: finalized || refund,
+        };
+      }
 
       const processedRefund = await this.prisma.refund.update({
         where: { id: refund.id },

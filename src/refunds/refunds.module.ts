@@ -11,9 +11,9 @@ import { RefundsXenditService } from './refunds-xendit.service';
 @Module({
   imports: [PrismaModule, AuditLogsModule],
   controllers: [
-    RefundsController,
     RefundsAdminController,
     RefundsWebhookController,
+    RefundsController,
   ],
   providers: [RefundsService, RefundsCalculator, RefundsXenditService],
   exports: [RefundsService],

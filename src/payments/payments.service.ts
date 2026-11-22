@@ -249,13 +249,16 @@ export class PaymentsService {
   }
 
   private getPaymentSessionId(body: WebhookBody) {
-    const paymentData = body.data;
+    const paymentData = body.data as Record<string, any> | undefined;
+    const rootData = body as Record<string, any>;
 
     return (
+      paymentData?.payment_id ??
       paymentData?.payment_session_id ??
       paymentData?.id ??
-      body.payment_session_id ??
-      body.id
+      rootData?.payment_id ??
+      rootData?.payment_session_id ??
+      rootData?.id
     );
   }
 

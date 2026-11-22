@@ -570,16 +570,10 @@ export class EventsService {
       },
     });
 
-    await this.auditLogs.log(
-      userId,
-      'COMPLETE',
-      'Event',
-      eventId,
-      {
-        title: event.title,
-        previousStatus: event.status,
-      },
-    );
+    await this.auditLogs.log(userId, 'COMPLETE', 'Event', eventId, {
+      title: event.title,
+      previousStatus: event.status,
+    });
 
     return {
       message: 'Event marked as completed successfully',
