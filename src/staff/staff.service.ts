@@ -19,30 +19,61 @@ export class StaffService {
     private readonly auditLogs: AuditLogsService,
   ) {}
 
-  async getAssignedEvents(userId: string) {
-    const assignments = await this.prisma.eventStaff.findMany({
-      where: { userId },
-      include: {
-        event: {
-          select: {
-            id: true,
-            title: true,
-            coverImageUrl: true,
-            status: true,
-            location: true,
-            startDatetime: true,
-            endDatetime: true,
-          },
-        },
-      },
-      orderBy: {
-        event: {
-          startDatetime: 'asc',
-        },
-      },
-    });
+  async getAssignedEvents(userId: string, userRole?: Role) {
+    const isAdmin = userRole === Role.ADMIN;
 
-    const eventIds = assignments.map((assignment) => assignment.event.id);
+    const eventEntries = isAdmin
+      ? (
+          await this.prisma.event.findMany({
+            where: {
+              status: { in: ['PUBLISHED', 'COMPLETED'] },
+            },
+            select: {
+              id: true,
+              title: true,
+              coverImageUrl: true,
+              status: true,
+              location: true,
+              startDatetime: true,
+              endDatetime: true,
+              createdAt: true,
+            },
+            orderBy: {
+              startDatetime: 'asc',
+            },
+          })
+        ).map((event) => ({
+          event,
+          assignedAt: event.createdAt,
+        }))
+      : (
+          await this.prisma.eventStaff.findMany({
+            where: { userId },
+            include: {
+              event: {
+                select: {
+                  id: true,
+                  title: true,
+                  coverImageUrl: true,
+                  status: true,
+                  location: true,
+                  startDatetime: true,
+                  endDatetime: true,
+                },
+              },
+            },
+            orderBy: {
+              event: {
+                startDatetime: 'asc',
+              },
+            },
+          })
+        ).map((assignment) => ({
+          event: assignment.event,
+          assignedAt: assignment.createdAt,
+        }));
+
+    const eventIds = eventEntries.map((entry) => entry.event.id);
 
     if (eventIds.length === 0) {
       return [];
@@ -82,8 +113,7 @@ export class StaffService {
 
     const now = new Date();
 
-    return assignments.map((assignment) => {
-      const event = assignment.event;
+    return eventEntries.map(({ event, assignedAt }) => {
       const counts = countsByEventId.get(event.id) ?? {
         totalParticipants: 0,
         totalRedeemed: 0,
@@ -103,13 +133,13 @@ export class StaffService {
         startDatetime: event.startDatetime,
         endDatetime: event.endDatetime,
         isActive,
-        assignedAt: assignment.createdAt,
+        assignedAt,
         participantSummary: counts,
       };
     });
   }
 
-  async getEventDashboard(userId: string, eventId: string) {
+  async getEventDashboard(userId: string, eventId: string, userRole?: Role) {
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
       select: {
@@ -126,17 +156,19 @@ export class StaffService {
       throw new NotFoundException('Event not found');
     }
 
-    const staffAssignment = await this.prisma.eventStaff.findUnique({
-      where: {
-        eventId_userId: {
-          eventId,
-          userId,
+    if (userRole !== Role.ADMIN) {
+      const staffAssignment = await this.prisma.eventStaff.findUnique({
+        where: {
+          eventId_userId: {
+            eventId,
+            userId,
+          },
         },
-      },
-    });
+      });
 
-    if (!staffAssignment) {
-      throw new ForbiddenException('You are not assigned to this event');
+      if (!staffAssignment) {
+        throw new ForbiddenException('You are not assigned to this event');
+      }
     }
 
     const [totalValid, totalRedeemed, recentRedemptions] = await Promise.all([
@@ -435,7 +467,18 @@ export class StaffService {
       where: { id: assignmentId },
       include: {
         event: { select: { title: true } },
-        user: { select: { fullName: true } },
+        user: {
+          select: {
+            id: true,
+            fullName: true,
+            role: true,
+            organizerProfile: {
+              select: {
+                status: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -448,6 +491,35 @@ export class StaffService {
         where: { id: assignmentId },
       });
 
+      if (tx.staffInvitation?.deleteMany) {
+        await tx.staffInvitation.deleteMany({
+          where: {
+            eventId: assignment.eventId,
+            userId: assignment.userId,
+          },
+        });
+      }
+
+      const remainingAssignments = await tx.eventStaff.count({
+        where: { userId: assignment.userId },
+      });
+
+      let roleRestoredToUser = false;
+      if (
+        remainingAssignments === 0 &&
+        assignment.user?.role === Role.STAFF &&
+        assignment.user?.organizerProfile?.status !== 'APPROVED'
+      ) {
+        const restored = await tx.user.updateMany({
+          where: {
+            id: assignment.userId,
+            role: Role.STAFF,
+          },
+          data: { role: Role.USER },
+        });
+        roleRestoredToUser = restored.count > 0;
+      }
+
       await this.auditLogs.log(
         actorId ?? null,
         'REMOVE_STAFF',
@@ -458,6 +530,8 @@ export class StaffService {
           eventTitle: assignment.event.title,
           userId: assignment.userId,
           staffName: assignment.user.fullName,
+          remainingAssignments,
+          roleRestoredToUser,
         },
         tx,
       );

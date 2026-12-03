@@ -21,6 +21,7 @@ import { UpdateEventDto } from './dto/update-event.dto';
 import { QueryAdminEventsDto } from './dto/query-admin-events.dto';
 import { QueryOrganizerEventsDto } from './dto/query-organizer-events.dto';
 import { SearchInvitableUsersDto } from './dto/search-invitable-users.dto';
+import { AddEventStaffDto } from './dto/add-event-staff.dto';
 
 import { JwtAuthGuard } from 'src/auth/guards/jwt-auth.guard';
 import { RoleGuard } from 'src/auth/guards/role.guard';
@@ -97,6 +98,43 @@ export class EventsController {
     return this.eventsService.getOrganizerEventCheckin(
       req.user.userId,
       eventId,
+    );
+  }
+
+  // GET STAFF FOR ORGANIZER EVENT
+  @UseGuards(JwtAuthGuard)
+  @Get('organizer/:eventId/staff')
+  getOrganizerEventStaff(@Req() req, @Param('eventId') eventId: string) {
+    return this.eventsService.getOrganizerEventStaff(req.user.userId, eventId);
+  }
+
+  // ADD STAFF TO ORGANIZER EVENT
+  @UseGuards(JwtAuthGuard)
+  @Post('organizer/:eventId/staff')
+  addOrganizerEventStaff(
+    @Req() req,
+    @Param('eventId') eventId: string,
+    @Body() dto: AddEventStaffDto,
+  ) {
+    return this.eventsService.addOrganizerEventStaff(
+      req.user.userId,
+      eventId,
+      dto,
+    );
+  }
+
+  // REMOVE PENDING STAFF INVITATION FROM ORGANIZER EVENT
+  @UseGuards(JwtAuthGuard)
+  @Delete('organizer/:eventId/staff/invitations/:invitationId')
+  removeOrganizerStaffInvitation(
+    @Req() req,
+    @Param('eventId') eventId: string,
+    @Param('invitationId') invitationId: string,
+  ) {
+    return this.eventsService.removeOrganizerStaffInvitation(
+      req.user.userId,
+      eventId,
+      invitationId,
     );
   }
 

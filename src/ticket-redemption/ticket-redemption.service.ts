@@ -7,12 +7,17 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TicketRedemptionDto } from './dto/ticket-redemption.dto';
+import { Role } from '../../generated/prisma/client';
 
 @Injectable()
 export class TicketRedemptionService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async lookupTicket(userId: string, dto: TicketRedemptionDto) {
+  async lookupTicket(
+    userId: string,
+    dto: TicketRedemptionDto,
+    userRole?: Role,
+  ) {
     const ticketCode = dto.ticketCode.trim().toUpperCase();
 
     const ticket = await this.prisma.issuedTicket.findUnique({
@@ -59,7 +64,7 @@ export class TicketRedemptionService {
 
     const staffAssignment = ticket.orderItem.ticketType.event.staffs;
 
-    if (staffAssignment.length === 0) {
+    if (userRole !== Role.ADMIN && staffAssignment.length === 0) {
       throw new ForbiddenException('You are not assigned to this event');
     }
 

@@ -41,12 +41,19 @@ describe('EventsService Admin Actions', () => {
         findUnique: jest.fn(),
       },
       staffInvitation: {
+        findUnique: jest.fn(),
+        findMany: jest.fn(),
         createMany: jest.fn(),
+        upsert: jest.fn(),
         update: jest.fn(),
         updateMany: jest.fn(),
+        delete: jest.fn(),
+        deleteMany: jest.fn(),
       },
       eventStaff: {
         findUnique: jest.fn(),
+        findMany: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
         create: jest.fn(),
         upsert: jest.fn(),
         delete: jest.fn(),
@@ -487,6 +494,26 @@ describe('EventsService Admin Actions', () => {
         ),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('should reject users with an approved organizer profile', async () => {
+      prisma.user.findMany.mockResolvedValue([
+        {
+          id: 'org-2',
+          emailVerified: true,
+          isSuspended: false,
+          role: Role.USER,
+          organizerProfile: { status: 'APPROVED' },
+        },
+      ]);
+
+      await expect(
+        service.createEvent(
+          'org-1',
+          { ...baseDto, invitedUserIds: ['org-2'] },
+          files,
+        ),
+      ).rejects.toThrow('Organizer accounts cannot be invited as staff.');
+    });
   });
 
   describe('approveEvent - staff invitation activation', () => {
@@ -530,6 +557,10 @@ describe('EventsService Admin Actions', () => {
           role: Role.USER,
           emailVerified: true,
           isSuspended: false,
+          OR: [
+            { organizerProfile: null },
+            { organizerProfile: { status: { not: 'APPROVED' } } },
+          ],
         },
         data: { role: Role.STAFF },
       });
@@ -627,6 +658,36 @@ describe('EventsService Admin Actions', () => {
               role: Role.ADMIN,
               emailVerified: true,
               isSuspended: false,
+            },
+          },
+        ],
+      });
+
+      prisma.event.update.mockResolvedValue({
+        ...baseEvent,
+        status: 'PUBLISHED',
+      });
+
+      await service.approveEvent('evt-1', 'admin-1');
+
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
+      expect(prisma.eventStaff.upsert).not.toHaveBeenCalled();
+    });
+
+    it('should skip approved organizer invitees at approval time', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        ...baseEvent,
+        staffInvitations: [
+          {
+            id: 'si-org',
+            userId: 'org-2',
+            activated: false,
+            user: {
+              id: 'org-2',
+              role: Role.USER,
+              emailVerified: true,
+              isSuspended: false,
+              organizerProfile: { status: 'APPROVED' },
             },
           },
         ],
@@ -864,11 +925,28 @@ describe('EventsService Admin Actions', () => {
       expect(whereArg.id).toEqual({ not: 'org-1' });
     });
 
-    it('should filter out suspended and unverified users via query', async () => {
-      prisma.user.findMany.mockResolvedValue([]);
-      prisma.user.count.mockResolvedValue(0);
+    it('should filter out suspended and unverified users via query and mark admins/organizers as uninvitable', async () => {
+      prisma.user.findMany.mockResolvedValue([
+        {
+          id: 'u-admin',
+          email: 'admin@test.com',
+          fullName: 'Admin User',
+          avatar: null,
+          role: Role.ADMIN,
+          organizerProfile: null,
+        },
+        {
+          id: 'u-org',
+          email: 'org2@test.com',
+          fullName: 'Other Organizer',
+          avatar: null,
+          role: Role.USER,
+          organizerProfile: { status: 'APPROVED' },
+        },
+      ]);
+      prisma.user.count.mockResolvedValue(2);
 
-      await service.searchInvitableUsers(
+      const result = await service.searchInvitableUsers(
         { search: 'test', page: 1, limit: 10 },
         'org-1',
       );
@@ -876,7 +954,17 @@ describe('EventsService Admin Actions', () => {
       const whereArg = prisma.user.findMany.mock.calls[0][0].where;
       expect(whereArg.emailVerified).toBe(true);
       expect(whereArg.isSuspended).toBe(false);
-      expect(whereArg.role).toEqual({ not: Role.ADMIN });
+      expect(result.data[0]).toMatchObject({
+        id: 'u-admin',
+        invitable: false,
+        ineligibleReason: 'Admin accounts cannot be invited as staff.',
+      });
+      expect(result.data[1]).toMatchObject({
+        id: 'u-org',
+        isOrganizer: true,
+        invitable: false,
+        ineligibleReason: 'Organizer accounts cannot be invited as staff.',
+      });
     });
 
     it('should cap limit at 20', async () => {
@@ -1051,13 +1139,23 @@ describe('EventsService Admin Actions', () => {
         id: 'es-1',
         eventId: 'evt-1',
         userId: 'staff-1',
-        user: { fullName: 'Dave' },
+        user: {
+          id: 'staff-1',
+          fullName: 'Dave',
+          role: Role.STAFF,
+          organizerProfile: null,
+        },
       });
 
       prisma.eventStaff.delete = jest.fn().mockResolvedValue({ id: 'es-1' });
+      prisma.eventStaff.count.mockResolvedValue(0);
 
       const result = await service.removeOrganizerStaff('u-1', 'evt-1', 'es-1');
       expect(result.message).toBe('Staff assignment removed successfully');
+      expect(prisma.user.updateMany).toHaveBeenCalledWith({
+        where: { id: 'staff-1', role: Role.STAFF },
+        data: { role: Role.USER },
+      });
       expect(auditLogs.log).toHaveBeenCalledWith(
         'u-1',
         'ORGANIZER_REMOVE_STAFF',
@@ -1066,6 +1164,139 @@ describe('EventsService Admin Actions', () => {
         expect.any(Object),
         expect.anything(),
       );
+    });
+
+    it('should keep STAFF role when user still has other active assignments', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'evt-1',
+        title: 'Festival',
+        organizerId: 'u-1',
+      });
+
+      prisma.eventStaff.findUnique.mockResolvedValue({
+        id: 'es-1',
+        eventId: 'evt-1',
+        userId: 'staff-1',
+        user: {
+          id: 'staff-1',
+          fullName: 'Dave',
+          role: Role.STAFF,
+          organizerProfile: null,
+        },
+      });
+
+      prisma.eventStaff.delete = jest.fn().mockResolvedValue({ id: 'es-1' });
+      prisma.eventStaff.count.mockResolvedValue(1);
+
+      await service.removeOrganizerStaff('u-1', 'evt-1', 'es-1');
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('addOrganizerEventStaff', () => {
+    beforeEach(() => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'org-1',
+        isSuspended: false,
+        organizerProfile: { status: 'APPROVED' },
+      });
+    });
+
+    it('should create pending invitations for DRAFT events without promoting role', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'evt-1',
+        title: 'Draft Fest',
+        status: 'DRAFT',
+        organizerId: 'org-1',
+        staffs: [],
+        staffInvitations: [],
+      });
+      prisma.user.findMany.mockResolvedValue([
+        {
+          id: 'u-1',
+          fullName: 'Alice',
+          emailVerified: true,
+          isSuspended: false,
+          role: Role.USER,
+          organizerProfile: null,
+        },
+      ]);
+      prisma.eventStaff.findMany.mockResolvedValue([]);
+      prisma.staffInvitation.findMany.mockResolvedValue([]);
+
+      const result = await service.addOrganizerEventStaff('org-1', 'evt-1', {
+        userIds: ['u-1'],
+      });
+
+      expect(prisma.staffInvitation.createMany).toHaveBeenCalledWith({
+        data: [{ eventId: 'evt-1', userId: 'u-1', activated: false }],
+      });
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
+      expect(result.message).toBe(
+        'Staff invitations added to event successfully',
+      );
+    });
+
+    it('should immediately promote USER and assign EventStaff on PUBLISHED events', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'evt-1',
+        title: 'Live Fest',
+        status: 'PUBLISHED',
+        organizerId: 'org-1',
+        staffs: [],
+        staffInvitations: [],
+      });
+      prisma.user.findMany.mockResolvedValue([
+        {
+          id: 'u-1',
+          fullName: 'Alice',
+          emailVerified: true,
+          isSuspended: false,
+          role: Role.USER,
+          organizerProfile: null,
+        },
+      ]);
+      prisma.eventStaff.findMany.mockResolvedValue([]);
+      prisma.staffInvitation.findMany.mockResolvedValue([]);
+
+      const result = await service.addOrganizerEventStaff('org-1', 'evt-1', {
+        userIds: ['u-1'],
+      });
+
+      expect(prisma.user.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { role: Role.STAFF },
+        }),
+      );
+      expect(prisma.eventStaff.upsert).toHaveBeenCalled();
+      expect(result.message).toBe(
+        'Staff members assigned to event successfully',
+      );
+    });
+
+    it('should reject duplicate assignment/invitation', async () => {
+      prisma.event.findUnique.mockResolvedValue({
+        id: 'evt-1',
+        title: 'Live Fest',
+        status: 'PUBLISHED',
+        organizerId: 'org-1',
+      });
+      prisma.user.findMany.mockResolvedValue([
+        {
+          id: 'u-1',
+          fullName: 'Alice',
+          emailVerified: true,
+          isSuspended: false,
+          role: Role.STAFF,
+          organizerProfile: null,
+        },
+      ]);
+      prisma.eventStaff.findMany.mockResolvedValue([{ userId: 'u-1' }]);
+      prisma.staffInvitation.findMany.mockResolvedValue([]);
+
+      await expect(
+        service.addOrganizerEventStaff('org-1', 'evt-1', { userIds: ['u-1'] }),
+      ).rejects.toThrow(ConflictException);
     });
   });
 });

@@ -14,6 +14,7 @@ import { UpdateEventDto } from './dto/update-event.dto';
 import { QueryAdminEventsDto } from './dto/query-admin-events.dto';
 import { QueryOrganizerEventsDto } from './dto/query-organizer-events.dto';
 import { SearchInvitableUsersDto } from './dto/search-invitable-users.dto';
+import { AddEventStaffDto } from './dto/add-event-staff.dto';
 import { buildPaginatedResponse } from '../shared/helpers/paginate';
 import { Prisma, Role } from '../../generated/prisma/client';
 
@@ -256,48 +257,7 @@ export class EventsService {
       : [];
 
     if (uniqueInvitedIds.length > 0) {
-      if (uniqueInvitedIds.includes(userId)) {
-        throw new BadRequestException('You cannot invite yourself as staff');
-      }
-
-      const invitedUsers = await this.prisma.user.findMany({
-        where: { id: { in: uniqueInvitedIds } },
-        select: {
-          id: true,
-          emailVerified: true,
-          isSuspended: true,
-          role: true,
-        },
-      });
-
-      const foundIds = new Set(invitedUsers.map((u) => u.id));
-      const missingIds = uniqueInvitedIds.filter((id) => !foundIds.has(id));
-
-      if (missingIds.length > 0) {
-        throw new BadRequestException(
-          `Users not found: ${missingIds.join(', ')}`,
-        );
-      }
-
-      const errors: string[] = [];
-
-      for (const u of invitedUsers) {
-        if (!u.emailVerified) {
-          errors.push(`User ${u.id} has not verified their email`);
-        }
-        if (u.isSuspended) {
-          errors.push(`User ${u.id} is suspended`);
-        }
-        if (u.role === Role.ADMIN) {
-          errors.push(
-            `User ${u.id} is an admin and cannot be invited as staff`,
-          );
-        }
-      }
-
-      if (errors.length > 0) {
-        throw new BadRequestException(errors);
-      }
+      await this.validateStaffInvitees(userId, uniqueInvitedIds);
     }
 
     const event = await this.prisma.$transaction(async (tx) => {
@@ -602,6 +562,11 @@ export class EventsService {
                     role: true,
                     emailVerified: true,
                     isSuspended: true,
+                    organizerProfile: {
+                      select: {
+                        status: true,
+                      },
+                    },
                   },
                 },
               },
@@ -649,7 +614,9 @@ export class EventsService {
           if (
             !user.emailVerified ||
             user.isSuspended ||
-            user.role === Role.ADMIN
+            user.role === Role.ADMIN ||
+            user.id === event.organizerId ||
+            user.organizerProfile?.status === 'APPROVED'
           ) {
             continue;
           }
@@ -661,6 +628,10 @@ export class EventsService {
                 role: Role.USER,
                 emailVerified: true,
                 isSuspended: false,
+                OR: [
+                  { organizerProfile: null },
+                  { organizerProfile: { status: { not: 'APPROVED' } } },
+                ],
               },
               data: { role: Role.STAFF },
             });
@@ -916,10 +887,7 @@ export class EventsService {
     };
   }
 
-  async searchInvitableUsers(
-    query: SearchInvitableUsersDto,
-    organizerId: string,
-  ) {
+  private async assertApprovedOrganizer(organizerId: string) {
     const organizer = await this.prisma.user.findUnique({
       where: { id: organizerId },
       include: { organizerProfile: true },
@@ -938,14 +906,104 @@ export class EventsService {
       );
     }
 
+    return organizer;
+  }
+
+  private async validateStaffInvitees(
+    organizerId: string,
+    rawUserIds: string[],
+  ) {
+    const uniqueInvitedIds = [...new Set(rawUserIds)];
+
+    if (uniqueInvitedIds.includes(organizerId)) {
+      throw new BadRequestException('You cannot invite yourself as staff');
+    }
+
+    const invitedUsers = await this.prisma.user.findMany({
+      where: { id: { in: uniqueInvitedIds } },
+      select: {
+        id: true,
+        fullName: true,
+        emailVerified: true,
+        isSuspended: true,
+        role: true,
+        organizerProfile: {
+          select: {
+            status: true,
+          },
+        },
+      },
+    });
+
+    const foundIds = new Set(invitedUsers.map((u) => u.id));
+    const missingIds = uniqueInvitedIds.filter((id) => !foundIds.has(id));
+
+    if (missingIds.length > 0) {
+      throw new BadRequestException(
+        `Users not found: ${missingIds.join(', ')}`,
+      );
+    }
+
+    const errors: string[] = [];
+
+    for (const u of invitedUsers) {
+      if (!u.emailVerified) {
+        errors.push(`User ${u.id} has not verified their email`);
+      }
+      if (u.isSuspended) {
+        errors.push(`User ${u.id} is suspended`);
+      }
+      if (u.role === Role.ADMIN) {
+        errors.push('Admin accounts cannot be invited as staff.');
+      }
+      if (u.organizerProfile?.status === 'APPROVED') {
+        errors.push('Organizer accounts cannot be invited as staff.');
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new BadRequestException(errors.length === 1 ? errors[0] : errors);
+    }
+
+    return { uniqueInvitedIds, invitedUsers };
+  }
+
+  async searchInvitableUsers(
+    query: SearchInvitableUsersDto,
+    organizerId: string,
+  ) {
+    await this.assertApprovedOrganizer(organizerId);
+
     const page = query.page || 1;
     const limit = Math.min(query.limit || 10, 20);
     const skip = (page - 1) * limit;
 
+    let alreadyAddedIds = new Set<string>();
+    if (query.eventId) {
+      const event = await this.prisma.event.findUnique({
+        where: { id: query.eventId },
+        select: {
+          id: true,
+          organizerId: true,
+          staffs: { select: { userId: true } },
+          staffInvitations: { select: { userId: true } },
+        },
+      });
+      if (!event) {
+        throw new NotFoundException('Event not found');
+      }
+      if (event.organizerId !== organizerId) {
+        throw new ForbiddenException('You are not the owner of this event');
+      }
+      alreadyAddedIds = new Set([
+        ...event.staffs.map((s) => s.userId),
+        ...event.staffInvitations.map((i) => i.userId),
+      ]);
+    }
+
     const where: Prisma.UserWhereInput = {
       emailVerified: true,
       isSuspended: false,
-      role: { not: Role.ADMIN },
       id: { not: organizerId },
       OR: [
         { fullName: { contains: query.search, mode: 'insensitive' } },
@@ -962,6 +1020,11 @@ export class EventsService {
           fullName: true,
           avatar: true,
           role: true,
+          organizerProfile: {
+            select: {
+              status: true,
+            },
+          },
         },
         orderBy: { fullName: 'asc' },
         skip,
@@ -970,7 +1033,32 @@ export class EventsService {
       this.prisma.user.count({ where }),
     ]);
 
-    return buildPaginatedResponse(users, total, page, limit);
+    const mappedUsers = users.map((u) => {
+      const isAdmin = u.role === Role.ADMIN;
+      const isOrganizer = u.organizerProfile?.status === 'APPROVED';
+      const alreadyAdded = alreadyAddedIds.has(u.id);
+      const invitable = !isAdmin && !isOrganizer && !alreadyAdded;
+      const ineligibleReason = isAdmin
+        ? 'Admin accounts cannot be invited as staff.'
+        : isOrganizer
+          ? 'Organizer accounts cannot be invited as staff.'
+          : alreadyAdded
+            ? 'User is already assigned or invited to this event.'
+            : null;
+
+      return {
+        id: u.id,
+        email: u.email,
+        fullName: u.fullName,
+        avatar: u.avatar,
+        role: u.role,
+        isOrganizer,
+        invitable,
+        ineligibleReason,
+      };
+    });
+
+    return buildPaginatedResponse(mappedUsers, total, page, limit);
   }
 
   async getMyEvents(userId: string, query?: QueryOrganizerEventsDto) {
@@ -1054,6 +1142,7 @@ export class EventsService {
           orderBy: { createdAt: 'desc' },
         },
         staffInvitations: {
+          where: { activated: false },
           include: {
             user: {
               select: {
@@ -1174,6 +1263,280 @@ export class EventsService {
     };
   }
 
+  async getOrganizerEventStaff(userId: string, eventId: string) {
+    await this.assertApprovedOrganizer(userId);
+
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        organizerId: true,
+        staffs: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                fullName: true,
+                email: true,
+                avatar: true,
+                role: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        staffInvitations: {
+          where: { activated: false },
+          include: {
+            user: {
+              select: {
+                id: true,
+                fullName: true,
+                email: true,
+                avatar: true,
+                role: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found');
+    }
+
+    if (event.organizerId !== userId) {
+      throw new ForbiddenException('You are not the owner of this event');
+    }
+
+    return {
+      eventId: event.id,
+      eventTitle: event.title,
+      eventStatus: event.status,
+      staffs: event.staffs,
+      staffInvitations: event.staffInvitations,
+    };
+  }
+
+  async addOrganizerEventStaff(
+    userId: string,
+    eventId: string,
+    dto: AddEventStaffDto,
+  ) {
+    await this.assertApprovedOrganizer(userId);
+
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        organizerId: true,
+      },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found');
+    }
+
+    if (event.organizerId !== userId) {
+      throw new ForbiddenException('You are not the owner of this event');
+    }
+
+    if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
+      throw new ConflictException(
+        'Cannot add staff to a cancelled or completed event',
+      );
+    }
+
+    const { uniqueInvitedIds, invitedUsers } = await this.validateStaffInvitees(
+      userId,
+      dto.userIds,
+    );
+
+    const [existingStaff, existingInvitations] = await Promise.all([
+      this.prisma.eventStaff.findMany({
+        where: { eventId, userId: { in: uniqueInvitedIds } },
+        select: { userId: true },
+      }),
+      this.prisma.staffInvitation.findMany({
+        where: { eventId, userId: { in: uniqueInvitedIds } },
+        select: { userId: true },
+      }),
+    ]);
+
+    const duplicateIds = new Set([
+      ...existingStaff.map((s) => s.userId),
+      ...existingInvitations.map((i) => i.userId),
+    ]);
+
+    if (duplicateIds.size > 0) {
+      throw new ConflictException(
+        'One or more selected users are already assigned or invited to this event',
+      );
+    }
+
+    const isPublished = event.status === 'PUBLISHED';
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        if (isPublished) {
+          for (const invitee of invitedUsers) {
+            if (invitee.role === Role.USER) {
+              const promoted = await tx.user.updateMany({
+                where: {
+                  id: invitee.id,
+                  role: Role.USER,
+                  emailVerified: true,
+                  isSuspended: false,
+                  OR: [
+                    { organizerProfile: null },
+                    { organizerProfile: { status: { not: 'APPROVED' } } },
+                  ],
+                },
+                data: { role: Role.STAFF },
+              });
+
+              if (promoted.count === 0) {
+                throw new BadRequestException(
+                  `User ${invitee.fullName} is no longer eligible for staff assignment`,
+                );
+              }
+            }
+
+            await tx.eventStaff.upsert({
+              where: {
+                eventId_userId: {
+                  eventId,
+                  userId: invitee.id,
+                },
+              },
+              create: {
+                eventId,
+                userId: invitee.id,
+              },
+              update: {},
+            });
+
+            await tx.staffInvitation.upsert({
+              where: {
+                eventId_userId: {
+                  eventId,
+                  userId: invitee.id,
+                },
+              },
+              create: {
+                eventId,
+                userId: invitee.id,
+                activated: true,
+              },
+              update: {
+                activated: true,
+              },
+            });
+          }
+        } else {
+          await tx.staffInvitation.createMany({
+            data: uniqueInvitedIds.map((inviteeId) => ({
+              eventId,
+              userId: inviteeId,
+              activated: false,
+            })),
+          });
+        }
+
+        await this.auditLogs.log(
+          userId,
+          'ORGANIZER_ADD_STAFF',
+          'Event',
+          eventId,
+          {
+            eventId,
+            eventTitle: event.title,
+            eventStatus: event.status,
+            addedUserIds: uniqueInvitedIds,
+            activatedImmediately: isPublished,
+          },
+          tx,
+        );
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    const updatedRoster = await this.getOrganizerEventStaff(userId, eventId);
+
+    return {
+      message: isPublished
+        ? 'Staff members assigned to event successfully'
+        : 'Staff invitations added to event successfully',
+      ...updatedRoster,
+    };
+  }
+
+  async removeOrganizerStaffInvitation(
+    userId: string,
+    eventId: string,
+    invitationId: string,
+  ) {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: { id: true, title: true, organizerId: true },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found');
+    }
+
+    if (event.organizerId !== userId) {
+      throw new ForbiddenException('You are not the owner of this event');
+    }
+
+    const invitation = await this.prisma.staffInvitation.findUnique({
+      where: { id: invitationId },
+      include: {
+        user: { select: { fullName: true } },
+      },
+    });
+
+    if (!invitation || invitation.eventId !== eventId) {
+      throw new NotFoundException('Staff invitation not found for this event');
+    }
+
+    if (invitation.activated) {
+      throw new ConflictException(
+        'Activated invitation must be removed via staff assignment removal',
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.staffInvitation.delete({
+        where: { id: invitationId },
+      });
+
+      await this.auditLogs.log(
+        userId,
+        'ORGANIZER_REMOVE_STAFF_INVITATION',
+        'StaffInvitation',
+        invitationId,
+        {
+          eventId,
+          eventTitle: event.title,
+          invitedUserId: invitation.userId,
+          invitedUserName: invitation.user.fullName,
+        },
+        tx,
+      );
+    });
+
+    return {
+      message: 'Pending staff invitation removed successfully',
+    };
+  }
+
   async removeOrganizerStaff(
     userId: string,
     eventId: string,
@@ -1194,7 +1557,20 @@ export class EventsService {
 
     const assignment = await this.prisma.eventStaff.findUnique({
       where: { id: assignmentId },
-      include: { user: { select: { fullName: true } } },
+      include: {
+        user: {
+          select: {
+            id: true,
+            fullName: true,
+            role: true,
+            organizerProfile: {
+              select: {
+                status: true,
+              },
+            },
+          },
+        },
+      },
     });
 
     if (!assignment || assignment.eventId !== eventId) {
@@ -1206,6 +1582,33 @@ export class EventsService {
         where: { id: assignmentId },
       });
 
+      await tx.staffInvitation.deleteMany({
+        where: {
+          eventId,
+          userId: assignment.userId,
+        },
+      });
+
+      const remainingAssignments = await tx.eventStaff.count({
+        where: { userId: assignment.userId },
+      });
+
+      let roleRestoredToUser = false;
+      if (
+        remainingAssignments === 0 &&
+        assignment.user?.role === Role.STAFF &&
+        assignment.user?.organizerProfile?.status !== 'APPROVED'
+      ) {
+        const restored = await tx.user.updateMany({
+          where: {
+            id: assignment.userId,
+            role: Role.STAFF,
+          },
+          data: { role: Role.USER },
+        });
+        roleRestoredToUser = restored.count > 0;
+      }
+
       await this.auditLogs.log(
         userId,
         'ORGANIZER_REMOVE_STAFF',
@@ -1216,6 +1619,8 @@ export class EventsService {
           eventTitle: event.title,
           staffUserId: assignment.userId,
           staffName: assignment.user.fullName,
+          remainingAssignments,
+          roleRestoredToUser,
         },
         tx,
       );

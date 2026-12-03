@@ -5,10 +5,12 @@ import { RoleGuard } from '../auth/guards/role.guard';
 import { Roles } from '../auth/decorators/role.decorator';
 import { TicketRedemptionService } from './ticket-redemption.service';
 import { TicketRedemptionDto } from './dto/ticket-redemption.dto';
+import { Role } from '../../generated/prisma/client';
 
 type AuthenticatedRequest = Request & {
   user: {
     userId: string;
+    role?: Role;
   };
 };
 
@@ -19,13 +21,17 @@ export class TicketRedemptionController {
   ) {}
 
   @UseGuards(JwtAuthGuard, RoleGuard)
-  @Roles('STAFF')
+  @Roles('STAFF', 'ADMIN')
   @Post('lookup')
   lookupTicket(
     @Req() req: AuthenticatedRequest,
     @Body() dto: TicketRedemptionDto,
   ) {
-    return this.ticketRedemptionService.lookupTicket(req.user.userId, dto);
+    return this.ticketRedemptionService.lookupTicket(
+      req.user.userId,
+      dto,
+      req.user.role,
+    );
   }
 
   @UseGuards(JwtAuthGuard, RoleGuard)

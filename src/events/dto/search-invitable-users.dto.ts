@@ -1,4 +1,10 @@
-import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import {
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 import { PaginationDto } from '../../shared/dto/pagination.dto';
 
 export class SearchInvitableUsersDto extends PaginationDto {
@@ -6,4 +12,8 @@ export class SearchInvitableUsersDto extends PaginationDto {
   @IsString()
   @MaxLength(255)
   declare search: string;
+
+  @IsOptional()
+  @IsUUID()
+  eventId?: string;
 }

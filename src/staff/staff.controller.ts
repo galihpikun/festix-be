@@ -16,10 +16,12 @@ import { QueryStaffDto } from './dto/query-staff.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RoleGuard } from '../auth/guards/role.guard';
 import { Roles } from '../auth/decorators/role.decorator';
+import { Role } from '../../generated/prisma/client';
 
 type AuthenticatedRequest = Request & {
   user: {
     userId: string;
+    role?: Role;
   };
 };
 
@@ -28,19 +30,23 @@ type AuthenticatedRequest = Request & {
 export class StaffController {
   constructor(private readonly staffService: StaffService) {}
 
-  @Roles('STAFF')
+  @Roles('STAFF', 'ADMIN')
   @Get('events')
   getAssignedEvents(@Req() req: AuthenticatedRequest) {
-    return this.staffService.getAssignedEvents(req.user.userId);
+    return this.staffService.getAssignedEvents(req.user.userId, req.user.role);
   }
 
-  @Roles('STAFF')
+  @Roles('STAFF', 'ADMIN')
   @Get('events/:eventId/dashboard')
   getEventDashboard(
     @Req() req: AuthenticatedRequest,
     @Param('eventId') eventId: string,
   ) {
-    return this.staffService.getEventDashboard(req.user.userId, eventId);
+    return this.staffService.getEventDashboard(
+      req.user.userId,
+      eventId,
+      req.user.role,
+    );
   }
 
   @Roles('ADMIN')

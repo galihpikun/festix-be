@@ -8,6 +8,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { PrismaService } from '../prisma/prisma.service';
 import { TicketRedemptionService } from './ticket-redemption.service';
 
+import { Role } from '../../generated/prisma/client';
+
 describe('TicketRedemptionService', () => {
   let service: TicketRedemptionService;
 
@@ -97,6 +99,25 @@ describe('TicketRedemptionService', () => {
       expect(result.order.orderNumber).toBe('ORD-123456');
       expect(result.order.paymentStatus).toBe('PAID');
       expect(result.owner.fullName).toBe('John Doe');
+    });
+
+    it('should allow ADMIN to lookup ticket without EventStaff assignment', async () => {
+      mockPrisma.issuedTicket.findUnique.mockResolvedValue({
+        ...mockTicketWithStaff,
+        orderItem: {
+          ...mockTicketWithStaff.orderItem,
+          ticketType: {
+            ...mockTicketWithStaff.orderItem.ticketType,
+            event: {
+              ...mockTicketWithStaff.orderItem.ticketType.event,
+              staffs: [],
+            },
+          },
+        },
+      });
+
+      const result = await service.lookupTicket('admin-1', dto, Role.ADMIN);
+      expect(result.ticketCode).toBe('TCK-ABCD-1234ABCD');
     });
 
     it('should throw NotFoundException if ticket does not exist', async () => {

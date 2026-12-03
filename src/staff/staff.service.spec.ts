@@ -21,15 +21,21 @@ describe('StaffService', () => {
         findMany: jest.fn(),
         findUnique: jest.fn(),
         count: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       event: {
         findUnique: jest.fn(),
+        findMany: jest.fn(),
       },
       eventStaff: {
         findMany: jest.fn(),
         findUnique: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
         create: jest.fn(),
         delete: jest.fn(),
+      },
+      staffInvitation: {
+        deleteMany: jest.fn(),
       },
       issuedTicket: {
         count: jest.fn(),
@@ -259,6 +265,71 @@ describe('StaffService', () => {
           redeemedAt,
         },
       ]);
+    });
+
+    it('should allow ADMIN to view event dashboard without EventStaff assignment', async () => {
+      prisma.event.findUnique.mockResolvedValue(mockEvent);
+      prisma.issuedTicket.count
+        .mockResolvedValueOnce(10)
+        .mockResolvedValueOnce(5);
+      prisma.issuedTicket.findMany.mockResolvedValue([]);
+
+      const result = await service.getEventDashboard(
+        'admin-1',
+        eventId,
+        Role.ADMIN,
+      );
+
+      expect(prisma.eventStaff.findUnique).not.toHaveBeenCalled();
+      expect(result.statistics.totalParticipants).toBe(10);
+    });
+  });
+
+  describe('removeAssignment', () => {
+    it('should restore STAFF role to USER when no assignments remain', async () => {
+      prisma.eventStaff.findUnique.mockResolvedValue({
+        id: 'assign-1',
+        eventId: 'event-1',
+        userId: 'staff-1',
+        event: { title: 'Concert' },
+        user: {
+          id: 'staff-1',
+          fullName: 'Bob',
+          role: Role.STAFF,
+          organizerProfile: null,
+        },
+      });
+      prisma.eventStaff.count.mockResolvedValue(0);
+
+      await service.removeAssignment('assign-1', 'admin-1');
+
+      expect(prisma.eventStaff.delete).toHaveBeenCalledWith({
+        where: { id: 'assign-1' },
+      });
+      expect(prisma.user.updateMany).toHaveBeenCalledWith({
+        where: { id: 'staff-1', role: Role.STAFF },
+        data: { role: Role.USER },
+      });
+    });
+
+    it('should preserve STAFF role when another assignment remains', async () => {
+      prisma.eventStaff.findUnique.mockResolvedValue({
+        id: 'assign-1',
+        eventId: 'event-1',
+        userId: 'staff-1',
+        event: { title: 'Concert' },
+        user: {
+          id: 'staff-1',
+          fullName: 'Bob',
+          role: Role.STAFF,
+          organizerProfile: null,
+        },
+      });
+      prisma.eventStaff.count.mockResolvedValue(2);
+
+      await service.removeAssignment('assign-1', 'admin-1');
+
+      expect(prisma.user.updateMany).not.toHaveBeenCalled();
     });
   });
 });
