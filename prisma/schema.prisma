@@ -70,6 +70,19 @@ enum OrganizerDocumentStatus {
   REJECTED
 }
 
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  SPAM
+  TRASHED
+}
+
+enum SupportAbuseLabel {
+  SPAM
+  TROLL
+}
+
 
 
 model User {
@@ -80,10 +93,14 @@ model User {
   avatar           String?
   role             Role              @default(USER)
   emailVerified    Boolean           @default(false) @map("email_verified")
-  isSuspended      Boolean           @default(false) @map("is_suspended")
-  suspendedAt      DateTime?         @map("suspended_at")
-  suspendReason    String?           @map("suspend_reason")
-  createdAt        DateTime          @default(now()) @map("created_at")
+  isSuspended             Boolean            @default(false) @map("is_suspended")
+  suspendedAt             DateTime?          @map("suspended_at")
+  suspendReason           String?            @map("suspend_reason")
+  supportFlagLabel        SupportAbuseLabel? @map("support_flag_label")
+  supportFlaggedAt        DateTime?          @map("support_flagged_at")
+  supportFlaggedById      String?            @map("support_flagged_by_id")
+  supportAlertDismissedAt DateTime?          @map("support_alert_dismissed_at")
+  createdAt               DateTime           @default(now()) @map("created_at")
   updatedAt        DateTime          @updatedAt @map("updated_at")
 
   // Relations
@@ -93,6 +110,8 @@ model User {
   staffInvitations StaffInvitation[]
   orders           Order[]
   refunds          Refund[]          @relation("UserRefunds")
+  supportTickets   SupportTicket[]   @relation("UserSupportTickets")
+  supportMessages  SupportMessage[]  @relation("UserSupportMessages")
   otps             Otp[]
 
   @@map("users")
@@ -374,4 +393,48 @@ model AuditLog {
   @@index([action])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+model SupportTicket {
+  id                 String              @id @default(uuid())
+  ticketNumber       String              @unique @map("ticket_number")
+  userId             String              @map("user_id")
+  title              String
+  description        String              @db.Text
+  status             SupportTicketStatus @default(OPEN)
+  isPotentialSpam    Boolean             @default(false) @map("is_potential_spam")
+  potentialSpamLabel SupportAbuseLabel?  @map("potential_spam_label")
+  adminReadAt        DateTime?           @map("admin_read_at")
+  lastMessageAt      DateTime            @default(now()) @map("last_message_at")
+  resolvedAt         DateTime?           @map("resolved_at")
+  resolvedById       String?             @map("resolved_by_id")
+  createdAt          DateTime            @default(now()) @map("created_at")
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+
+  user          User                @relation("UserSupportTickets", fields: [userId], references: [id], onDelete: Restrict)
+  messages      SupportMessage[]
+
+  @@index([userId, status])
+  @@index([status, lastMessageAt])
+  @@index([adminReadAt])
+  @@index([createdAt])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id         String        @id @default(uuid())
+  ticketId   String        @map("ticket_id")
+  senderId   String        @map("sender_id")
+  senderRole Role          @map("sender_role")
+  message    String        @db.Text
+  readAt     DateTime?     @map("read_at")
+  createdAt  DateTime      @default(now()) @map("created_at")
+
+  ticket     SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  sender     User          @relation("UserSupportMessages", fields: [senderId], references: [id], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+  @@index([ticketId, senderRole, readAt])
+  @@index([senderId])
+  @@map("support_messages")
 }

@@ -18,6 +18,7 @@ import { AuditLogsModule } from './audit-logs/audit-logs.module';
 import { UsersModule } from './users/users.module';
 import { StaffModule } from './staff/staff.module';
 import { RefundsModule } from './refunds/refunds.module';
+import { SupportModule } from './support/support.module';
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { RefundsModule } from './refunds/refunds.module';
     UsersModule,
     StaffModule,
     RefundsModule,
+    SupportModule,
   ],
   controllers: [AppController],
   providers: [AppService],
