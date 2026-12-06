@@ -13,6 +13,7 @@ import { RefundsXenditService } from './refunds-xendit.service';
 import { CreateCustomerRefundDto } from './dto/create-customer-refund.dto';
 import { QueryCustomerRefundsDto } from './dto/query-customer-refunds.dto';
 import { QueryAdminRefundsDto } from './dto/query-admin-refunds.dto';
+import { QueryOrganizerRefundsDto } from './dto/query-organizer-refunds.dto';
 import { RejectRefundDto } from './dto/reject-refund.dto';
 import { buildPaginatedResponse } from '../shared/helpers/paginate';
 import {
@@ -456,6 +457,405 @@ export class RefundsService {
     }
 
     return refund;
+  }
+
+  // ==========================================
+  // ORGANIZER MONITORING WORKFLOW (READ-ONLY)
+  // ==========================================
+
+  private async verifyApprovedOrganizer(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        organizerProfile: {
+          select: {
+            status: true,
+            organizationName: true,
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    if (!user.organizerProfile || user.organizerProfile.status !== 'APPROVED') {
+      throw new ForbiddenException(
+        'Your organizer account has not been approved',
+      );
+    }
+
+    return user;
+  }
+
+  private async verifyOrganizerEventScope(userId: string, eventId?: string) {
+    if (!eventId) return;
+
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        id: true,
+        organizerId: true,
+      },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found');
+    }
+
+    if (event.organizerId !== userId) {
+      throw new ForbiddenException(
+        'You do not have permission to access refunds for this event',
+      );
+    }
+  }
+
+  private toMoneyNumber(value: Prisma.Decimal): number {
+    return Number(
+      value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2),
+    );
+  }
+
+  async getOrganizerRefundStats(userId: string, eventId?: string) {
+    await this.verifyApprovedOrganizer(userId);
+    await this.verifyOrganizerEventScope(userId, eventId);
+
+    const refunds = await this.prisma.refund.findMany({
+      where: {
+        event: { organizerId: userId },
+        ...(eventId && { eventId }),
+      },
+      select: {
+        id: true,
+        status: true,
+        originalAmount: true,
+        deductionAmount: true,
+        amount: true,
+      },
+    });
+
+    let totalRequests = 0;
+    let pendingApprovalCount = 0;
+    let approvedCount = 0;
+    let processingCount = 0;
+    let succeededCount = 0;
+    let rejectedCount = 0;
+    let failedCount = 0;
+
+    let successfulRefundedDec = new Prisma.Decimal(0);
+    let successfulOriginalDec = new Prisma.Decimal(0);
+    let successfulDeductionDec = new Prisma.Decimal(0);
+    let pendingRefundDec = new Prisma.Decimal(0);
+
+    for (const refund of refunds) {
+      totalRequests += 1;
+      const amountDec = new Prisma.Decimal(refund.amount);
+      const originalDec = new Prisma.Decimal(refund.originalAmount);
+      const deductionDec = new Prisma.Decimal(refund.deductionAmount);
+
+      switch (refund.status) {
+        case RefundStatus.PENDING:
+        case RefundStatus.PENDING_APPROVAL:
+          pendingApprovalCount += 1;
+          pendingRefundDec = pendingRefundDec.add(amountDec);
+          break;
+        case RefundStatus.APPROVED:
+          approvedCount += 1;
+          pendingRefundDec = pendingRefundDec.add(amountDec);
+          break;
+        case RefundStatus.PROCESSING:
+          processingCount += 1;
+          pendingRefundDec = pendingRefundDec.add(amountDec);
+          break;
+        case RefundStatus.SUCCEEDED:
+          succeededCount += 1;
+          successfulRefundedDec = successfulRefundedDec.add(amountDec);
+          successfulOriginalDec = successfulOriginalDec.add(originalDec);
+          successfulDeductionDec = successfulDeductionDec.add(deductionDec);
+          break;
+        case RefundStatus.REJECTED:
+          rejectedCount += 1;
+          break;
+        case RefundStatus.FAILED:
+          failedCount += 1;
+          break;
+      }
+    }
+
+    return {
+      totalRequests,
+      pendingCount: pendingApprovalCount + approvedCount + processingCount,
+      pendingApprovalCount,
+      approvedCount,
+      processingCount,
+      succeededCount,
+      rejectedCount,
+      failedCount,
+      rejectedOrFailedCount: rejectedCount + failedCount,
+      successfulRefundedAmount: this.toMoneyNumber(successfulRefundedDec),
+      successfulOriginalAmount: this.toMoneyNumber(successfulOriginalDec),
+      successfulDeductionAmount: this.toMoneyNumber(successfulDeductionDec),
+      pendingRefundAmount: this.toMoneyNumber(pendingRefundDec),
+    };
+  }
+
+  async getOrganizerRefunds(userId: string, query: QueryOrganizerRefundsDto) {
+    await this.verifyApprovedOrganizer(userId);
+    await this.verifyOrganizerEventScope(userId, query.eventId);
+
+    const page = query.page || 1;
+    const limit = query.limit || 10;
+    const skip = (page - 1) * limit;
+    const search = query.search?.trim();
+
+    const where: Prisma.RefundWhereInput = {
+      event: { organizerId: userId },
+      ...(query.status && { status: query.status }),
+      ...(query.type && { type: query.type }),
+      ...(query.eventId && { eventId: query.eventId }),
+      ...(search && {
+        OR: [
+          { id: { contains: search, mode: 'insensitive' } },
+          {
+            order: {
+              orderNumber: { contains: search, mode: 'insensitive' },
+            },
+          },
+          {
+            event: {
+              title: { contains: search, mode: 'insensitive' },
+            },
+          },
+          {
+            requestedBy: {
+              fullName: { contains: search, mode: 'insensitive' },
+            },
+          },
+        ],
+      }),
+    };
+
+    const [refunds, total] = await Promise.all([
+      this.prisma.refund.findMany({
+        where,
+        select: {
+          id: true,
+          orderId: true,
+          eventId: true,
+          type: true,
+          status: true,
+          originalAmount: true,
+          deductionAmount: true,
+          amount: true,
+          reason: true,
+          adminReason: true,
+          approvedAt: true,
+          rejectedAt: true,
+          succeededAt: true,
+          failedAt: true,
+          createdAt: true,
+          updatedAt: true,
+          event: {
+            select: {
+              id: true,
+              title: true,
+              location: true,
+              coverImageUrl: true,
+              startDatetime: true,
+              endDatetime: true,
+              status: true,
+            },
+          },
+          order: {
+            select: {
+              id: true,
+              orderNumber: true,
+              paymentStatus: true,
+              createdAt: true,
+            },
+          },
+          requestedBy: {
+            select: {
+              id: true,
+              fullName: true,
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }],
+        skip,
+        take: limit,
+      }),
+      this.prisma.refund.count({ where }),
+    ]);
+
+    return buildPaginatedResponse(refunds, total, page, limit);
+  }
+
+  async getOrganizerRefundDetail(userId: string, refundId: string) {
+    await this.verifyApprovedOrganizer(userId);
+
+    const refund = await this.prisma.refund.findUnique({
+      where: { id: refundId },
+      select: {
+        id: true,
+        orderId: true,
+        eventId: true,
+        type: true,
+        status: true,
+        originalAmount: true,
+        deductionAmount: true,
+        amount: true,
+        reason: true,
+        adminReason: true,
+        approvedAt: true,
+        rejectedAt: true,
+        succeededAt: true,
+        failedAt: true,
+        createdAt: true,
+        updatedAt: true,
+        event: {
+          select: {
+            id: true,
+            organizerId: true,
+            title: true,
+            location: true,
+            coverImageUrl: true,
+            startDatetime: true,
+            endDatetime: true,
+            status: true,
+          },
+        },
+        order: {
+          select: {
+            id: true,
+            orderNumber: true,
+            paymentStatus: true,
+            createdAt: true,
+            orderItems: {
+              select: {
+                id: true,
+                quantity: true,
+                price: true,
+                ticketType: {
+                  select: {
+                    id: true,
+                    name: true,
+                    eventId: true,
+                    price: true,
+                  },
+                },
+                issuedTickets: {
+                  select: {
+                    id: true,
+                    ticketCode: true,
+                    isRedeemed: true,
+                    isCancelled: true,
+                    isRefunded: true,
+                    refundedAt: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+        requestedBy: {
+          select: {
+            id: true,
+            fullName: true,
+          },
+        },
+      },
+    });
+
+    if (!refund) {
+      throw new NotFoundException('Refund not found');
+    }
+
+    if (refund.event.organizerId !== userId) {
+      throw new ForbiddenException(
+        'You do not have permission to view this refund record',
+      );
+    }
+
+    // Scope order items strictly to this event so multi-event orders do not expose unrelated events
+    const scopedOrderItems = refund.order.orderItems.filter(
+      (item) => item.ticketType.eventId === refund.eventId,
+    );
+
+    const timeline: {
+      key: string;
+      label: string;
+      timestamp: Date;
+      note?: string | null;
+    }[] = [
+      {
+        key: 'REQUESTED',
+        label:
+          refund.type === RefundType.EVENT_CANCELLATION
+            ? 'Automatic cancellation refund created'
+            : 'Refund requested by customer',
+        timestamp: refund.createdAt,
+      },
+    ];
+
+    if (refund.approvedAt) {
+      timeline.push({
+        key: 'APPROVED',
+        label: 'Approved by admin',
+        timestamp: refund.approvedAt,
+      });
+    }
+
+    if (refund.status === RefundStatus.PROCESSING) {
+      timeline.push({
+        key: 'PROCESSING',
+        label: 'Refund processing with payment gateway',
+        timestamp: refund.updatedAt,
+      });
+    }
+
+    if (refund.succeededAt) {
+      timeline.push({
+        key: 'SUCCEEDED',
+        label: 'Refund completed & credited to customer',
+        timestamp: refund.succeededAt,
+      });
+    }
+
+    if (refund.rejectedAt) {
+      timeline.push({
+        key: 'REJECTED',
+        label: 'Rejected by admin',
+        timestamp: refund.rejectedAt,
+        note: refund.adminReason,
+      });
+    }
+
+    if (refund.failedAt) {
+      timeline.push({
+        key: 'FAILED',
+        label: 'Refund failed during payment gateway processing',
+        timestamp: refund.failedAt,
+      });
+    }
+
+    const { organizerId: _omitOrgId, ...safeEvent } = refund.event;
+    void _omitOrgId;
+
+    return {
+      ...refund,
+      event: safeEvent,
+      order: {
+        id: refund.order.id,
+        orderNumber: refund.order.orderNumber,
+        paymentStatus: refund.order.paymentStatus,
+        createdAt: refund.order.createdAt,
+        orderItems: scopedOrderItems,
+      },
+      timeline,
+    };
   }
 
   async approveRefund(adminId: string, refundId: string) {

@@ -25,6 +25,9 @@ describe('RefundsService', () => {
 
   beforeEach(async () => {
     prisma = {
+      user: {
+        findUnique: jest.fn(),
+      },
       order: {
         findUnique: jest.fn(),
       },
@@ -300,6 +303,227 @@ describe('RefundsService', () => {
           data: { availableQuota: { increment: 2 } },
         }),
       );
+    });
+  });
+
+  describe('organizer refund monitoring (read-only & scoped)', () => {
+    it('should forbid unapproved or non-organizer users from accessing organizer refund metrics or lists', async () => {
+      prisma.user.findUnique.mockResolvedValueOnce({
+        id: 'user-regular',
+        organizerProfile: null,
+      });
+
+      await expect(
+        service.getOrganizerRefundStats('user-regular'),
+      ).rejects.toThrow(ForbiddenException);
+
+      prisma.user.findUnique.mockResolvedValueOnce({
+        id: 'org-pending',
+        organizerProfile: { status: 'PENDING', organizationName: 'WaitCo' },
+      });
+
+      await expect(
+        service.getOrganizerRefunds('org-pending', { page: 1, limit: 10 }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should block an organizer from querying refunds of another organizer event or refund detail', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'org-1',
+        organizerProfile: { status: 'APPROVED', organizationName: 'Org One' },
+      });
+      prisma.event.findUnique.mockResolvedValueOnce({
+        id: 'evt-other',
+        organizerId: 'org-2',
+      });
+
+      await expect(
+        service.getOrganizerRefunds('org-1', {
+          page: 1,
+          limit: 10,
+          eventId: 'evt-other',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      prisma.refund.findUnique.mockResolvedValueOnce({
+        id: 'ref-other',
+        orderId: 'ord-99',
+        eventId: 'evt-other',
+        type: RefundType.CUSTOMER_REQUEST,
+        status: RefundStatus.PENDING_APPROVAL,
+        originalAmount: new Prisma.Decimal('100000'),
+        deductionAmount: new Prisma.Decimal('5000'),
+        amount: new Prisma.Decimal('95000'),
+        reason: 'Wrong date',
+        adminReason: null,
+        approvedAt: null,
+        rejectedAt: null,
+        succeededAt: null,
+        failedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        event: {
+          id: 'evt-other',
+          organizerId: 'org-2',
+          title: 'Other Org Event',
+          location: 'Bandung',
+          coverImageUrl: null,
+          startDatetime: new Date(),
+          endDatetime: new Date(),
+          status: 'PUBLISHED',
+        },
+        order: {
+          id: 'ord-99',
+          orderNumber: 'ORD-99',
+          paymentStatus: 'PAID',
+          createdAt: new Date(),
+          orderItems: [],
+        },
+        requestedBy: { id: 'cust-1', fullName: 'Other Customer' },
+      });
+
+      await expect(
+        service.getOrganizerRefundDetail('org-1', 'ref-other'),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should aggregate organizer refund stats without double-counting and scope multi-event order items in detail', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'org-1',
+        organizerProfile: { status: 'APPROVED', organizationName: 'Org One' },
+      });
+      prisma.refund.findMany.mockResolvedValueOnce([
+        {
+          id: 'r1',
+          status: RefundStatus.SUCCEEDED,
+          originalAmount: new Prisma.Decimal('100000'),
+          deductionAmount: new Prisma.Decimal('5000'),
+          amount: new Prisma.Decimal('95000'),
+        },
+        {
+          id: 'r2',
+          status: RefundStatus.PENDING_APPROVAL,
+          originalAmount: new Prisma.Decimal('80000'),
+          deductionAmount: new Prisma.Decimal('4000'),
+          amount: new Prisma.Decimal('76000'),
+        },
+        {
+          id: 'r3',
+          status: RefundStatus.PROCESSING,
+          originalAmount: new Prisma.Decimal('50000'),
+          deductionAmount: new Prisma.Decimal('0'),
+          amount: new Prisma.Decimal('50000'),
+        },
+        {
+          id: 'r4',
+          status: RefundStatus.REJECTED,
+          originalAmount: new Prisma.Decimal('40000'),
+          deductionAmount: new Prisma.Decimal('2000'),
+          amount: new Prisma.Decimal('38000'),
+        },
+        {
+          id: 'r5',
+          status: RefundStatus.FAILED,
+          originalAmount: new Prisma.Decimal('20000'),
+          deductionAmount: new Prisma.Decimal('1000'),
+          amount: new Prisma.Decimal('19000'),
+        },
+      ]);
+
+      const stats = await service.getOrganizerRefundStats('org-1');
+      expect(stats).toEqual({
+        totalRequests: 5,
+        pendingCount: 2,
+        pendingApprovalCount: 1,
+        approvedCount: 0,
+        processingCount: 1,
+        succeededCount: 1,
+        rejectedCount: 1,
+        failedCount: 1,
+        rejectedOrFailedCount: 2,
+        successfulRefundedAmount: 95000,
+        successfulOriginalAmount: 100000,
+        successfulDeductionAmount: 5000,
+        pendingRefundAmount: 126000,
+      });
+
+      const now = new Date();
+      prisma.refund.findUnique.mockResolvedValueOnce({
+        id: 'r1',
+        orderId: 'ord-multi',
+        eventId: 'evt-owned',
+        type: RefundType.CUSTOMER_REQUEST,
+        status: RefundStatus.SUCCEEDED,
+        originalAmount: new Prisma.Decimal('100000'),
+        deductionAmount: new Prisma.Decimal('5000'),
+        amount: new Prisma.Decimal('95000'),
+        reason: 'Schedule conflict',
+        adminReason: null,
+        approvedAt: now,
+        rejectedAt: null,
+        succeededAt: now,
+        failedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        event: {
+          id: 'evt-owned',
+          organizerId: 'org-1',
+          title: 'My Concert',
+          location: 'Jakarta',
+          coverImageUrl: null,
+          startDatetime: now,
+          endDatetime: now,
+          status: 'PUBLISHED',
+        },
+        order: {
+          id: 'ord-multi',
+          orderNumber: 'ORD-MULTI',
+          paymentStatus: 'PAID',
+          createdAt: now,
+          orderItems: [
+            {
+              id: 'oi-mine',
+              quantity: 2,
+              price: new Prisma.Decimal('50000'),
+              ticketType: {
+                id: 'tt-mine',
+                name: 'GA',
+                eventId: 'evt-owned',
+                price: new Prisma.Decimal('50000'),
+              },
+              issuedTickets: [
+                {
+                  id: 'it-1',
+                  ticketCode: 'TCK-1',
+                  isRedeemed: false,
+                  isCancelled: true,
+                  isRefunded: true,
+                  refundedAt: now,
+                },
+              ],
+            },
+            {
+              id: 'oi-someone-else',
+              quantity: 1,
+              price: new Prisma.Decimal('300000'),
+              ticketType: {
+                id: 'tt-other',
+                name: 'Other Org VIP',
+                eventId: 'evt-other',
+                price: new Prisma.Decimal('300000'),
+              },
+              issuedTickets: [],
+            },
+          ],
+        },
+        requestedBy: { id: 'cust-1', fullName: 'Budi Santoso' },
+      });
+
+      const detail = await service.getOrganizerRefundDetail('org-1', 'r1');
+      expect(detail.order.orderItems).toHaveLength(1);
+      expect(detail.order.orderItems[0].id).toBe('oi-mine');
+      expect(detail.timeline).toHaveLength(3);
+      expect(detail.event).not.toHaveProperty('organizerId');
     });
   });
 });

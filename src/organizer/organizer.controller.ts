@@ -77,8 +77,15 @@ export class OrganizerController {
   // Get Organizer Dashboard
   @UseGuards(JwtAuthGuard)
   @Get('dashboard')
-  getDashboard(@Req() req: any) {
+  getDashboard(@Req() req: { user: { userId: string } }) {
     return this.organizerService.getOrganizerDashboard(req.user.userId);
+  }
+
+  // Get Organizer Analytics (Financial breakdown, monthly series & per-event revenue)
+  @UseGuards(JwtAuthGuard)
+  @Get('analytics')
+  getAnalytics(@Req() req: { user: { userId: string } }) {
+    return this.organizerService.getOrganizerAnalytics(req.user.userId);
   }
 
   // Get Organizer Staff Roster

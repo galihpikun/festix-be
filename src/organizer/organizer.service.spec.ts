@@ -36,6 +36,9 @@ describe('OrganizerService Admin Review', () => {
       orderItem: {
         findMany: jest.fn(),
       },
+      refund: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       issuedTicket: {
         count: jest.fn(),
       },
@@ -297,6 +300,275 @@ describe('OrganizerService Admin Review', () => {
       expect(result.pending).toHaveLength(1);
       expect(result.pending[0].type).toBe('PENDING');
       expect(result.totalCount).toBe(2);
+    });
+  });
+
+  describe('financial accuracy & refund deductions', () => {
+    beforeEach(() => {
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'u-org',
+        organizerProfile: {
+          organizationName: 'Creative Fest',
+          status: 'APPROVED',
+        },
+      });
+      prisma.event.count.mockResolvedValue(2);
+      prisma.issuedTicket.count.mockResolvedValue(1);
+      prisma.event.findMany.mockResolvedValue([]);
+    });
+
+    it('should deduct only SUCCEEDED refunds (using actual payout after 5% deduction) and exclude PENDING/PROCESSING/REJECTED/FAILED', async () => {
+      prisma.orderItem.findMany.mockResolvedValue([
+        {
+          id: 'oi-1',
+          quantity: 2,
+          price: '100000',
+          createdAt: new Date(),
+          order: {
+            id: 'ord-1',
+            orderNumber: 'ORD-001',
+            createdAt: new Date(),
+            user: { id: 'c-1', fullName: 'Alice', email: 'alice@test.com' },
+          },
+          ticketType: {
+            id: 'tt-1',
+            name: 'VIP',
+            eventId: 'evt-1',
+            event: { id: 'evt-1', title: 'Event A' },
+          },
+          issuedTickets: [
+            { id: 't-1', isRefunded: true },
+            { id: 't-2', isRefunded: true },
+          ],
+        },
+        {
+          id: 'oi-2',
+          quantity: 1,
+          price: '150000',
+          createdAt: new Date(),
+          order: {
+            id: 'ord-2',
+            orderNumber: 'ORD-002',
+            createdAt: new Date(),
+            user: { id: 'c-2', fullName: 'Bob', email: 'bob@test.com' },
+          },
+          ticketType: {
+            id: 'tt-2',
+            name: 'Regular',
+            eventId: 'evt-1',
+            event: { id: 'evt-1', title: 'Event A' },
+          },
+          issuedTickets: [{ id: 't-3', isRefunded: false }],
+        },
+        {
+          id: 'oi-3',
+          quantity: 1,
+          price: '50000',
+          createdAt: new Date(),
+          order: {
+            id: 'ord-3',
+            orderNumber: 'ORD-003',
+            createdAt: new Date(),
+            user: { id: 'c-3', fullName: 'Carol', email: 'carol@test.com' },
+          },
+          ticketType: {
+            id: 'tt-3',
+            name: 'Early Bird',
+            eventId: 'evt-2',
+            event: { id: 'evt-2', title: 'Event B' },
+          },
+          issuedTickets: [{ id: 't-4', isRefunded: false }],
+        },
+      ]);
+
+      prisma.refund.findMany.mockResolvedValue([
+        {
+          id: 'ref-succ',
+          orderId: 'ord-1',
+          eventId: 'evt-1',
+          type: 'CUSTOMER_REQUEST',
+          status: 'SUCCEEDED',
+          originalAmount: '200000',
+          deductionAmount: '10000',
+          amount: '190000', // 95% payout after 5% deduction
+          createdAt: new Date(),
+          succeededAt: new Date(),
+        },
+        {
+          id: 'ref-pending',
+          orderId: 'ord-2',
+          eventId: 'evt-1',
+          type: 'CUSTOMER_REQUEST',
+          status: 'PENDING_APPROVAL',
+          originalAmount: '150000',
+          deductionAmount: '7500',
+          amount: '142500',
+          createdAt: new Date(),
+          succeededAt: null,
+        },
+        {
+          id: 'ref-proc',
+          orderId: 'ord-3',
+          eventId: 'evt-2',
+          type: 'EVENT_CANCELLATION',
+          status: 'PROCESSING',
+          originalAmount: '50000',
+          deductionAmount: '0',
+          amount: '50000',
+          createdAt: new Date(),
+          succeededAt: null,
+        },
+        {
+          id: 'ref-rej',
+          orderId: 'ord-x',
+          eventId: 'evt-1',
+          type: 'CUSTOMER_REQUEST',
+          status: 'REJECTED',
+          originalAmount: '100000',
+          deductionAmount: '5000',
+          amount: '95000',
+          createdAt: new Date(),
+          succeededAt: null,
+        },
+        {
+          id: 'ref-fail',
+          orderId: 'ord-y',
+          eventId: 'evt-1',
+          type: 'CUSTOMER_REQUEST',
+          status: 'FAILED',
+          originalAmount: '100000',
+          deductionAmount: '5000',
+          amount: '95000',
+          createdAt: new Date(),
+          succeededAt: null,
+        },
+      ]);
+
+      const dash = await service.getOrganizerDashboard('u-org');
+
+      // Gross = 200,000 + 150,000 + 50,000 = 400,000
+      expect(dash.metrics.grossRevenue).toBe(400000);
+      // Successful refunds = ONLY SUCCEEDED Refund.amount = 190,000
+      expect(dash.metrics.successfulRefunds).toBe(190000);
+      expect(dash.metrics.successfulRefundsOriginal).toBe(200000);
+      expect(dash.metrics.successfulRefundsDeduction).toBe(10000);
+      // Net = 400,000 - 190,000 = 210,000 (not reduced by pending/processing/rejected/failed)
+      expect(dash.metrics.netRevenue).toBe(210000);
+      expect(dash.metrics.pendingRefundsAmount).toBe(192500); // 142500 + 50000
+      expect(dash.metrics.pendingRefundsCount).toBe(2);
+      expect(dash.metrics.succeededRefundsCount).toBe(1);
+      expect(dash.metrics.rejectedOrFailedRefundsCount).toBe(2);
+      // Active tickets = 4 total issued - 2 refunded = 2
+      expect(dash.metrics.grossTicketsSold).toBe(4);
+      expect(dash.metrics.refundedTicketsCount).toBe(2);
+      expect(dash.metrics.totalTicketsSold).toBe(2);
+      expect(dash.metrics.paidOrdersCount).toBe(3);
+      expect(dash.metrics.activePaidOrdersCount).toBe(2);
+    });
+
+    it('should isolate multi-event revenue & refunds accurately per event and avoid floating point drift', async () => {
+      prisma.orderItem.findMany.mockResolvedValue([
+        {
+          id: 'oi-a',
+          quantity: 3,
+          price: '33333.33',
+          createdAt: new Date(),
+          order: {
+            id: 'ord-multi',
+            orderNumber: 'ORD-MULTI',
+            createdAt: new Date(),
+            user: { id: 'c-1', fullName: 'Dana', email: 'dana@test.com' },
+          },
+          ticketType: {
+            id: 'tt-a',
+            name: 'Pass A',
+            eventId: 'evt-a',
+            event: { id: 'evt-a', title: 'Owned Event A' },
+          },
+          issuedTickets: [
+            { id: 'ta-1', isRefunded: true },
+            { id: 'ta-2', isRefunded: true },
+            { id: 'ta-3', isRefunded: true },
+          ],
+        },
+        {
+          id: 'oi-b',
+          quantity: 2,
+          price: '75000',
+          createdAt: new Date(),
+          order: {
+            id: 'ord-multi',
+            orderNumber: 'ORD-MULTI',
+            createdAt: new Date(),
+            user: { id: 'c-1', fullName: 'Dana', email: 'dana@test.com' },
+          },
+          ticketType: {
+            id: 'tt-b',
+            name: 'Pass B',
+            eventId: 'evt-b',
+            event: { id: 'evt-b', title: 'Owned Event B' },
+          },
+          issuedTickets: [
+            { id: 'tb-1', isRefunded: false },
+            { id: 'tb-2', isRefunded: false },
+          ],
+        },
+      ]);
+
+      prisma.refund.findMany.mockResolvedValue([
+        {
+          id: 'ref-a',
+          orderId: 'ord-multi',
+          eventId: 'evt-a',
+          type: 'CUSTOMER_REQUEST',
+          status: 'SUCCEEDED',
+          originalAmount: '99999.99',
+          deductionAmount: '5000.00',
+          amount: '94999.99',
+          createdAt: new Date(),
+          succeededAt: new Date(),
+        },
+      ]);
+
+      prisma.event.findMany.mockResolvedValue([
+        {
+          id: 'evt-a',
+          title: 'Owned Event A',
+          status: 'PUBLISHED',
+          startDatetime: new Date(),
+          category: { name: 'Music' },
+          ticketTypes: [{ id: 'tt-a', quota: 50, availableQuota: 50 }],
+        },
+        {
+          id: 'evt-b',
+          title: 'Owned Event B',
+          status: 'PUBLISHED',
+          startDatetime: new Date(),
+          category: { name: 'Art' },
+          ticketTypes: [{ id: 'tt-b', quota: 50, availableQuota: 48 }],
+        },
+      ]);
+
+      const analytics = await service.getOrganizerAnalytics('u-org');
+
+      // 3 * 33333.33 + 150000 = 249999.99
+      expect(analytics.metrics.grossRevenue).toBe(249999.99);
+      expect(analytics.metrics.successfulRefunds).toBe(94999.99);
+      expect(analytics.metrics.netRevenue).toBe(155000);
+
+      const evtA = analytics.eventBreakdown.find((e) => e.id === 'evt-a')!;
+      const evtB = analytics.eventBreakdown.find((e) => e.id === 'evt-b')!;
+      expect(evtA.grossRevenue).toBe(99999.99);
+      expect(evtA.successfulRefunds).toBe(94999.99);
+      expect(evtA.netRevenue).toBe(5000);
+      expect(evtA.activeTicketsSold).toBe(0);
+      expect(evtA.refundedTicketsCount).toBe(3);
+
+      expect(evtB.grossRevenue).toBe(150000);
+      expect(evtB.successfulRefunds).toBe(0);
+      expect(evtB.netRevenue).toBe(150000);
+      expect(evtB.activeTicketsSold).toBe(2);
+      expect(evtB.refundedTicketsCount).toBe(0);
     });
   });
 });
