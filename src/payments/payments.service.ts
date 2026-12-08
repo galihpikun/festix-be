@@ -248,17 +248,27 @@ export class PaymentsService {
     return order;
   }
 
-  private getPaymentSessionId(body: WebhookBody) {
-    const paymentData = body.data as Record<string, any> | undefined;
-    const rootData = body as Record<string, any>;
+  private pickString(
+    obj: Record<string, unknown> | undefined,
+    key: string,
+  ): string | undefined {
+    const val = obj?.[key];
+    return typeof val === 'string' && val.length > 0 ? val : undefined;
+  }
+
+  private getPaymentSessionId(body: WebhookBody): string | undefined {
+    const paymentData: Record<string, unknown> | undefined = body.data;
+    const rootData: Record<string, unknown> = body;
 
     return (
-      paymentData?.payment_id ??
-      paymentData?.payment_session_id ??
-      paymentData?.id ??
-      rootData?.payment_id ??
-      rootData?.payment_session_id ??
-      rootData?.id
+      this.pickString(paymentData, 'payment_request_id') ??
+      this.pickString(rootData, 'payment_request_id') ??
+      this.pickString(paymentData, 'payment_id') ??
+      this.pickString(rootData, 'payment_id') ??
+      this.pickString(paymentData, 'payment_session_id') ??
+      this.pickString(rootData, 'payment_session_id') ??
+      this.pickString(paymentData, 'id') ??
+      this.pickString(rootData, 'id')
     );
   }
 

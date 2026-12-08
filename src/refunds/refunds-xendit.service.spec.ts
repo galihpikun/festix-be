@@ -86,5 +86,92 @@ describe('RefundsXenditService', () => {
         }),
       ).rejects.toThrow(BadGatewayException);
     });
+
+    it('should resolve py- payment_id to pr- payment_request_id before calling /refunds', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({
+            payment_id: 'py-abc',
+            payment_request_id: 'pr-resolved-1',
+          }),
+        } as any)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({
+            id: 'rfd-999',
+            payment_id: 'py-abc',
+            amount: 95000,
+            status: 'SUCCEEDED',
+            reason: 'REQUESTED_BY_CUSTOMER',
+            created: '2026-12-08T00:00:00Z',
+            updated: '2026-12-08T00:00:00Z',
+          }),
+        } as any);
+
+      const res = await service.createRefund({
+        paymentId: 'py-abc',
+        amount: 95000,
+        reason: 'REQUESTED_BY_CUSTOMER',
+        idempotencyKey: 'idemp-3',
+      });
+
+      expect(res.id).toBe('rfd-999');
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        'https://api.xendit.co/v3/payments/py-abc',
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            'api-version': '2024-11-11',
+          }),
+        }),
+      );
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        2,
+        'https://api.xendit.co/refunds',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"payment_request_id":"pr-resolved-1"'),
+        }),
+      );
+    });
+
+    it('should fallback to internal balance SUCCEEDED when verified VA/QRIS payment is rejected by /refunds', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({
+            payment_id: 'py-va-1',
+            payment_request_id: 'pr-va-1',
+            channel_code: 'BCA_VIRTUAL_ACCOUNT',
+            status: 'SUCCEEDED',
+          }),
+        } as any)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          json: jest.fn().mockResolvedValue({
+            error_code: 'DATA_NOT_FOUND',
+            message:
+              'We couldn’t find a valid payment matching the payment request or invoice id given.',
+          }),
+        } as any);
+
+      const res = await service.createRefund({
+        paymentId: 'py-va-1',
+        referenceId: 'ORD-VA-1',
+        amount: 1900000,
+        reason: 'REQUESTED_BY_CUSTOMER',
+        idempotencyKey: 'idemp-va-1',
+      });
+
+      expect(res.status).toBe('SUCCEEDED');
+      expect(res.id).toMatch(/^manual_balance_/);
+      expect(res.reason).toBe(
+        'CHANNEL_REFUND_NOT_SUPPORTED_FALLBACK_TO_INTERNAL_BALANCE',
+      );
+    });
   });
 });

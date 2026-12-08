@@ -55,6 +55,7 @@ type CreatedRefundRecord = Refund & {
 type AutoRefundJob = {
   refundId: string;
   paymentId: string | null;
+  referenceId: string;
   amount: number;
   reason: string;
   idempotencyKey: string | null;
@@ -880,7 +881,10 @@ export class RefundsService {
       throw new NotFoundException('Refund not found');
     }
 
-    if (refund.status !== RefundStatus.PENDING_APPROVAL) {
+    if (
+      refund.status !== RefundStatus.PENDING_APPROVAL &&
+      refund.status !== RefundStatus.FAILED
+    ) {
       throw new ConflictException(
         `Refund cannot be approved from status "${refund.status}"`,
       );
@@ -888,16 +892,20 @@ export class RefundsService {
 
     const now = new Date();
 
-    // Atomic conditional lock
+    // Atomic conditional lock (allow retrying FAILED gateway dispatches)
     const updated = await this.prisma.refund.updateMany({
       where: {
         id: refund.id,
-        status: RefundStatus.PENDING_APPROVAL,
+        status: {
+          in: [RefundStatus.PENDING_APPROVAL, RefundStatus.FAILED],
+        },
       },
       data: {
         status: RefundStatus.APPROVED,
         approvedById: adminId,
         approvedAt: now,
+        failedAt: null,
+        failureReason: null,
       },
     });
 
@@ -935,6 +943,7 @@ export class RefundsService {
 
       const xenditRes = await this.xenditService.createRefund({
         paymentId,
+        referenceId: refund.order.orderNumber,
         amount: refund.amount.toNumber(),
         reason: xenditReason,
         idempotencyKey: refund.idempotencyKey || randomUUID(),
@@ -1362,6 +1371,7 @@ export class RefundsService {
       createdRefunds.push({
         refundId: refund.id,
         paymentId: order.pgTransactionId,
+        referenceId: order.orderNumber,
         amount: calculation.refundAmount.toNumber(),
         reason: refund.reason,
         idempotencyKey: refund.idempotencyKey,
@@ -1377,6 +1387,7 @@ export class RefundsService {
               if (!job.paymentId) continue;
               const res = await this.xenditService.createRefund({
                 paymentId: job.paymentId,
+                referenceId: job.referenceId,
                 amount: job.amount,
                 reason: job.reason,
                 idempotencyKey: job.idempotencyKey || randomUUID(),
