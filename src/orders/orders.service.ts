@@ -10,8 +10,16 @@ import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { QueryAdminOrdersDto } from './dto/query-admin-orders.dto';
+import {
+  computeNikHmac,
+  encryptNik,
+  isValidNik,
+  normalizeNik,
+} from './nik-crypto.util';
 import { buildPaginatedResponse } from '../shared/helpers/paginate';
 import { Prisma } from '../../generated/prisma/client';
+
+const MAX_TICKETS_PER_NIK_PER_EVENT = 4;
 
 @Injectable()
 export class OrdersService {
@@ -31,7 +39,16 @@ export class OrdersService {
       throw new NotFoundException('User not found');
     }
 
-    const fingerprint = this.computeFingerprint(dto);
+    const normalizedNik = normalizeNik(dto.nik ?? '');
+    if (!isValidNik(normalizedNik)) {
+      throw new BadRequestException(
+        'NIK must contain exactly 16 numeric digits',
+      );
+    }
+
+    const nikHmac = computeNikHmac(normalizedNik);
+    const nikEncrypted = encryptNik(normalizedNik);
+    const fingerprint = this.computeFingerprint(dto, nikHmac);
 
     if (dto.idempotencyKey) {
       const existing = await this.prisma.order.findUnique({
@@ -139,6 +156,75 @@ export class OrdersService {
         }
       }
 
+      const resolvedEventId = eventId!;
+      const requestedQuantity = dto.items.reduce(
+        (sum, item) => sum + item.quantity,
+        0,
+      );
+
+      // Serialize concurrent checkouts for the same NIK + event to prevent limit bypass
+      if (typeof tx.$executeRaw === 'function') {
+        const lockKey = `${resolvedEventId}:${nikHmac}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      }
+
+      const existingOrders = await tx.order.findMany({
+        where: {
+          identity: {
+            nikHmac,
+          },
+          OR: [
+            { paymentStatus: 'PAID' },
+            { paymentStatus: 'PENDING', expiresAt: { gt: now } },
+          ],
+          orderItems: {
+            some: {
+              ticketType: {
+                eventId: resolvedEventId,
+              },
+            },
+          },
+        },
+        select: {
+          id: true,
+          orderItems: {
+            where: {
+              ticketType: {
+                eventId: resolvedEventId,
+              },
+            },
+            select: {
+              quantity: true,
+            },
+          },
+        },
+      });
+
+      const existingTicketCount = existingOrders.reduce(
+        (total, existingOrder) =>
+          total +
+          existingOrder.orderItems.reduce(
+            (itemSum, orderItem) => itemSum + orderItem.quantity,
+            0,
+          ),
+        0,
+      );
+
+      if (
+        existingTicketCount + requestedQuantity >
+        MAX_TICKETS_PER_NIK_PER_EVENT
+      ) {
+        const remaining = Math.max(
+          0,
+          MAX_TICKETS_PER_NIK_PER_EVENT - existingTicketCount,
+        );
+        throw new ConflictException(
+          remaining === 0
+            ? `Batas pembelian tercapai: NIK ini sudah memiliki ${existingTicketCount} dari maksimal ${MAX_TICKETS_PER_NIK_PER_EVENT} tiket untuk event ini.`
+            : `Melebihi batas pembelian: maksimal ${MAX_TICKETS_PER_NIK_PER_EVENT} tiket per NIK per event. NIK ini sudah memiliki ${existingTicketCount} tiket (sisa kuota pembelian: ${remaining} tiket).`,
+        );
+      }
+
       for (let i = 0; i < dto.items.length; i++) {
         const ticketType = ticketTypes[i]!;
         const item = dto.items[i];
@@ -185,6 +271,12 @@ export class OrdersService {
           expiresAt,
           idempotencyKey: dto.idempotencyKey ?? null,
           requestFingerprint: dto.idempotencyKey ? fingerprint : null,
+          identity: {
+            create: {
+              nikEncrypted,
+              nikHmac,
+            },
+          },
           orderItems: {
             create: orderItemsData,
           },
@@ -595,11 +687,15 @@ export class OrdersService {
     return `ORD-${datePart}-${randomPart}`;
   }
 
-  private computeFingerprint(dto: CreateOrderDto): string {
+  private computeFingerprint(dto: CreateOrderDto, nikHmac?: string): string {
     const normalized = dto.items
       .map((item) => `${item.ticketTypeId}:${item.quantity}`)
       .sort()
       .join('|');
-    return createHash('sha256').update(normalized).digest('hex');
+    const resolvedNikHmac =
+      nikHmac ?? computeNikHmac(normalizeNik(dto.nik ?? ''));
+    return createHash('sha256')
+      .update(`${normalized}|${resolvedNikHmac}`)
+      .digest('hex');
   }
 }

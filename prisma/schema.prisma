@@ -279,12 +279,26 @@ model Order {
   updatedAt           DateTime      @updatedAt @map("updated_at")
 
   // Relations
-  user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  user            User           @relation(fields: [userId], references: [id], onDelete: Restrict)
   orderItems      OrderItem[]
   refunds         Refund[]
+  identity        OrderIdentity?
 
   @@unique([userId, idempotencyKey])
   @@map("orders")
+}
+
+model OrderIdentity {
+  id           String   @id @default(uuid())
+  orderId      String   @unique @map("order_id")
+  nikEncrypted String   @map("nik_encrypted")
+  nikHmac      String   @map("nik_hmac")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([nikHmac])
+  @@map("order_identities")
 }
 
 model OrderItem {

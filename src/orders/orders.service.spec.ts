@@ -8,6 +8,10 @@ import { Prisma } from '../../generated/prisma/client';
 import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrdersService } from './orders.service';
+import { computeNikHmac, decryptNik } from './nik-crypto.util';
+
+const TEST_NIK = '3201234567890001';
+const TEST_NIK_ALT = '3201234567890002';
 
 describe('OrdersService', () => {
   let service: OrdersService;
@@ -53,11 +57,13 @@ describe('OrdersService', () => {
   };
 
   const mockTx = {
+    $executeRaw: jest.fn(),
     ticketType: {
       findUnique: jest.fn(),
       updateMany: jest.fn(),
     },
     order: {
+      findMany: jest.fn(),
       create: jest.fn(),
     },
   };
@@ -82,6 +88,7 @@ describe('OrdersService', () => {
   };
 
   beforeEach(async () => {
+    process.env.JWT_SECRET = 'test-jwt-secret-for-nik-crypto';
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OrdersService,
@@ -92,6 +99,8 @@ describe('OrdersService', () => {
 
     service = module.get<OrdersService>(OrdersService);
     jest.clearAllMocks();
+    mockTx.$executeRaw.mockResolvedValue(1);
+    mockTx.order.findMany.mockResolvedValue([]);
   });
 
   it('should be defined', () => {
@@ -156,11 +165,32 @@ describe('OrdersService', () => {
           { ticketTypeId: 'tt-a', quantity: 1 },
           { ticketTypeId: 'tt-b', quantity: 1 },
         ],
+        nik: TEST_NIK,
       });
 
       expect(result.message).toBe('Order created successfully');
       expect(result.paymentUrl).toBe('https://pay.xendit.co/test');
       expect(mockTx.ticketType.updateMany).toHaveBeenCalledTimes(2);
+      expect(mockTx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(mockTx.order.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            identity: {
+              create: {
+                nikEncrypted: expect.stringMatching(/^v1:/),
+                nikHmac: computeNikHmac(TEST_NIK),
+              },
+            },
+          }),
+        }),
+      );
+      const createArg = mockTx.order.create.mock.calls[0][0];
+      expect(createArg.data.identity.create.nikEncrypted).not.toContain(
+        TEST_NIK,
+      );
+      expect(decryptNik(createArg.data.identity.create.nikEncrypted)).toBe(
+        TEST_NIK,
+      );
     });
 
     it('should reject duplicate ticket types in items', async () => {
@@ -173,6 +203,7 @@ describe('OrdersService', () => {
             { ticketTypeId: 'tt-a', quantity: 1 },
             { ticketTypeId: 'tt-a', quantity: 2 },
           ],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -202,6 +233,7 @@ describe('OrdersService', () => {
             { ticketTypeId: 'tt-a', quantity: 1 },
             { ticketTypeId: 'tt-b', quantity: 1 },
           ],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -220,6 +252,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-1', {
           items: [{ ticketTypeId: 'tt-nonexist', quantity: 1 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(NotFoundException);
     });
@@ -243,6 +276,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-1', {
           items: [{ ticketTypeId: 'tt-a', quantity: 1 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -269,6 +303,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-1', {
           items: [{ ticketTypeId: 'tt-a', quantity: 1 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -287,9 +322,146 @@ describe('OrdersService', () => {
 
       await expect(
         service.createOrder('user-1', {
-          items: [{ ticketTypeId: 'tt-a', quantity: 999 }],
+          items: [{ ticketTypeId: 'tt-a', quantity: 4 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(ConflictException);
+    });
+  });
+
+  describe('createOrder - NIK 4-ticket limit per event', () => {
+    it('should reject invalid NIK format', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+
+      await expect(
+        service.createOrder('user-1', {
+          items: [{ ticketTypeId: 'tt-a', quantity: 1 }],
+          nik: '12345',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.createOrder('user-1', {
+          items: [{ ticketTypeId: 'tt-a', quantity: 1 }],
+          nik: '320123456789000A',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject purchasing more than 4 tickets in a single order', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+      mockPrisma.order.findUnique.mockResolvedValue(null);
+
+      mockPrisma.$transaction.mockImplementation(
+        async (cb: (tx: typeof mockTx) => Promise<unknown>) => {
+          mockTx.ticketType.findUnique
+            .mockResolvedValueOnce(mockTicketTypeA)
+            .mockResolvedValueOnce(mockTicketTypeB);
+          mockTx.order.findMany.mockResolvedValueOnce([]);
+          return cb(mockTx);
+        },
+      );
+
+      await expect(
+        service.createOrder('user-1', {
+          items: [
+            { ticketTypeId: 'tt-a', quantity: 3 },
+            { ticketTypeId: 'tt-b', quantity: 2 },
+          ],
+          nik: TEST_NIK,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      expect(mockTx.ticketType.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('should allow up to 4 tickets across variations/orders and reject the 5th for same NIK', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+      mockPrisma.order.findUnique.mockResolvedValue(null);
+
+      mockPrisma.$transaction.mockImplementation(
+        async (cb: (tx: typeof mockTx) => Promise<unknown>) => {
+          mockTx.ticketType.findUnique.mockResolvedValueOnce(mockTicketTypeB);
+          mockTx.order.findMany.mockResolvedValueOnce([
+            { id: 'ord-paid', orderItems: [{ quantity: 2 }] },
+            { id: 'ord-pending', orderItems: [{ quantity: 2 }] },
+          ]);
+          return cb(mockTx);
+        },
+      );
+
+      await expect(
+        service.createOrder('user-2', {
+          items: [{ ticketTypeId: 'tt-b', quantity: 1 }],
+          nik: TEST_NIK,
+        }),
+      ).rejects.toThrow(/Batas pembelian tercapai/);
+
+      expect(mockTx.order.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            identity: { nikHmac: computeNikHmac(TEST_NIK) },
+            OR: [
+              { paymentStatus: 'PAID' },
+              { paymentStatus: 'PENDING', expiresAt: { gt: expect.any(Date) } },
+            ],
+          }),
+        }),
+      );
+      expect(mockTx.ticketType.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('should allow exact remaining allowance (e.g., 2 existing + 2 requested = 4)', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+      mockPrisma.order.findUnique.mockResolvedValue(null);
+
+      const createdOrder = {
+        id: 'order-4',
+        orderNumber: 'ORD-20261023-FOUR',
+        userId: 'user-2',
+        totalAmount: new Prisma.Decimal(500000),
+        paymentStatus: 'PENDING',
+        paymentUrl: null,
+        idempotencyKey: null,
+        requestFingerprint: null,
+        orderItems: [
+          {
+            ticketTypeId: 'tt-b',
+            quantity: 2,
+            price: new Prisma.Decimal(250000),
+            ticketType: mockTicketTypeB,
+          },
+        ],
+      };
+
+      mockPrisma.$transaction.mockImplementation(
+        async (cb: (tx: typeof mockTx) => Promise<unknown>) => {
+          mockTx.ticketType.findUnique.mockResolvedValueOnce(mockTicketTypeB);
+          mockTx.order.findMany.mockResolvedValueOnce([
+            { id: 'ord-paid', orderItems: [{ quantity: 2 }] },
+          ]);
+          mockTx.ticketType.updateMany.mockResolvedValue({ count: 1 });
+          mockTx.order.create.mockResolvedValue(createdOrder);
+          return cb(mockTx);
+        },
+      );
+
+      mockPayments.createPaymentSession.mockResolvedValue({
+        paymentSessionId: 'ps-4',
+        paymentUrl: 'https://pay.xendit.co/four',
+      });
+      mockPrisma.order.update.mockResolvedValue({
+        ...createdOrder,
+        paymentUrl: 'https://pay.xendit.co/four',
+      });
+
+      const res = await service.createOrder('user-2', {
+        items: [{ ticketTypeId: 'tt-b', quantity: 2 }],
+        nik: TEST_NIK,
+      });
+
+      expect(res.paymentUrl).toBe('https://pay.xendit.co/four');
+      expect(mockTx.ticketType.updateMany).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -310,6 +482,7 @@ describe('OrdersService', () => {
 
       const dto = {
         items: [{ ticketTypeId: 'tt-a', quantity: 2 }],
+        nik: TEST_NIK,
         idempotencyKey: 'idem-key-1',
       };
 
@@ -325,8 +498,14 @@ describe('OrdersService', () => {
       expect(mockPrisma.$transaction).not.toHaveBeenCalled();
     });
 
-    it('should reject idempotency key reuse with different fingerprint', async () => {
+    it('should reject idempotency key reuse with different NIK', async () => {
       mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+
+      const originalDto = {
+        items: [{ ticketTypeId: 'tt-a', quantity: 2 }],
+        nik: TEST_NIK,
+        idempotencyKey: 'idem-key-1',
+      };
 
       const existingOrder = {
         id: 'order-existing',
@@ -334,7 +513,7 @@ describe('OrdersService', () => {
         userId: 'user-1',
         paymentStatus: 'PENDING',
         paymentUrl: 'https://pay.xendit.co/existing',
-        requestFingerprint: 'different-fingerprint',
+        requestFingerprint: (service as any).computeFingerprint(originalDto),
         idempotencyKey: 'idem-key-1',
         orderItems: [],
       };
@@ -344,6 +523,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-1', {
           items: [{ ticketTypeId: 'tt-a', quantity: 2 }],
+          nik: TEST_NIK_ALT,
           idempotencyKey: 'idem-key-1',
         }),
       ).rejects.toThrow(ConflictException);
@@ -405,6 +585,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-1', {
           items: [{ ticketTypeId: 'tt-a', quantity: 2 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -417,6 +598,7 @@ describe('OrdersService', () => {
       await expect(
         service.createOrder('user-missing', {
           items: [{ ticketTypeId: 'tt-a', quantity: 1 }],
+          nik: TEST_NIK,
         }),
       ).rejects.toThrow(NotFoundException);
     });
